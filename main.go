@@ -1,37 +1,105 @@
 package main
 
 import (
+	"bufio"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
+	"strings"
 	"time"
-	"unicode"
 
 	"golang.org/x/term"
 )
 
-func enableRawMode() func() {
-	// NOTE: Modern terminals (like Ghostty) use the `CSI u` protocol, sending escape sequences (like \x1b[109;5u) for `Ctrl+M` / `Ctrl+I` instead of legacy \r (13) or \t (9)
-	fd := int(os.Stdin.Fd())
-	oldState, err := term.MakeRaw(fd)
-	if err != nil {
-		panic(err)
-	}
-	return func() {
-		term.Restore(fd, oldState)
-	}
+const (
+	edithVersion = "0.0.1"
+	edithTabStop = 8
+)
+
+var errQuit = errors.New("quit")
+
+type Key int
+
+const (
+	keyNone Key = 0
+	keyEsc  Key = '\x1b'
+
+	arrowLeft Key = iota + 1000
+	arrowRight
+	arrowUp
+	arrowDown
+	delKey
+	homeKey
+	endKey
+	pageUp
+	pageDown
+)
+
+func ctrlKey(key byte) Key {
+	// 0b0001_1111
+	return Key(key & 0x1f)
 }
 
-func main() {
-	restore := enableRawMode()
-	defer restore()
+type eRow struct {
+	chars  string
+	render string
+}
+type editor struct {
+	fd            int
+	rowOffset     int
+	colOffset     int
+	screenRows    int
+	screenCols    int
+	cx            int
+	cy            int
+	rx            int
+	rows          []eRow
+	filename      string
+	statusMsg     string
+	statusMsgTime time.Time
+}
 
+func newEditor(fd int) (*editor, error) {
+	rows, cols, err := getWindowSize(fd)
+	if err != nil {
+		return nil, err
+	}
+	e := &editor{
+		fd:         fd,
+		screenRows: rows - 2,
+		screenCols: cols,
+	}
+	return e, nil
+}
+
+// terminal
+
+// NOTE: Modern terminals (like Ghostty) use the `CSI u` protocol, sending escape sequences (like \x1b[109;5u) for `Ctrl+M` / `Ctrl+I` instead of legacy \r (13) or \t (9)
+func enableRawMode(fd int) (func(), error) {
+	oldState, err := term.MakeRaw(fd)
+	if err != nil {
+		return nil, err
+	}
+
+	restore := func() {
+		_ = term.Restore(fd, oldState)
+	}
+
+	return restore, nil
+}
+
+func startKeyReader() (<-chan byte, <-chan error) {
 	keys := make(chan byte)
+	errs := make(chan error, 1)
+
 	go func() {
+		defer close(keys)
 		buf := make([]byte, 1)
 		for {
 			n, err := os.Stdin.Read(buf)
-			if n != 1 || err != nil {
-				close(keys)
+			if err != nil {
+				errs <- err
 				return
 			}
 			if n == 1 {
@@ -40,25 +108,449 @@ func main() {
 		}
 	}()
 
-	for {
-		var c byte
-		select {
-		case key, ok := <-keys:
-			if !ok {
-				return
+	return keys, errs
+}
+
+func (e *editor) readSeqByte(keys <-chan byte, errs <-chan error) (byte, bool, error) {
+	select {
+	case b, ok := <-keys:
+		if !ok {
+			return 0, false, errors.New("input channel closed")
+		}
+		return b, true, nil
+	case err := <-errs:
+		return 0, false, err
+	case <-time.After(2 * time.Millisecond):
+		return 0, false, nil
+	}
+}
+
+func (e *editor) readKey(keys <-chan byte, errs <-chan error) (Key, error) {
+	var c byte
+	select {
+	case key, ok := <-keys:
+		if !ok {
+			return keyNone, errors.New("input channel closed")
+		}
+		c = key
+	case err := <-errs:
+		return keyNone, err
+	case <-time.After(100 * time.Millisecond):
+		return keyNone, nil
+	}
+
+	if c == '\x1b' {
+		seq0, ok, err := e.readSeqByte(keys, errs)
+		if err != nil || !ok {
+			return keyEsc, err
+		}
+
+		seq1, ok, err := e.readSeqByte(keys, errs)
+		if err != nil || !ok {
+			return keyEsc, err
+		}
+
+		switch seq0 {
+		case '[':
+			if seq1 >= '0' && seq1 <= '9' {
+				seq2, ok, err := e.readSeqByte(keys, errs)
+				if err != nil || !ok {
+					return keyEsc, err
+				}
+
+				if seq2 == '~' {
+					switch seq1 {
+					case '1', '7':
+						return homeKey, nil
+					case '3':
+						return delKey, nil
+					case '4', '8':
+						return endKey, nil
+					case '5':
+						return pageUp, nil
+					case '6':
+						return pageDown, nil
+					}
+				}
+			} else {
+				switch seq1 {
+				case 'A':
+					return arrowUp, nil
+				case 'B':
+					return arrowDown, nil
+				case 'C':
+					return arrowRight, nil
+				case 'D':
+					return arrowLeft, nil
+				case 'H':
+					return homeKey, nil
+				case 'F':
+					return endKey, nil
+				}
 			}
-			c = key
-		case <-time.After(100 * time.Millisecond):
-			c = 0
+		case 'O':
+			switch seq1 {
+			case 'H':
+				return homeKey, nil
+			case 'F':
+				return endKey, nil
+			}
 		}
 
-		if unicode.IsControl(rune(c)) {
-			fmt.Printf("%d\r\n", c)
+		return keyEsc, nil
+	}
+
+	return Key(c), nil
+}
+
+func getWindowSize(fd int) (rows, cols int, err error) {
+	w, h, err := term.GetSize(fd)
+	if err != nil {
+		return 0, 0, fmt.Errorf("get terminal size: %w", err)
+	}
+	if w == 0 {
+		return 0, 0, fmt.Errorf("terminal width is 0")
+	}
+	if h == 0 {
+		return 0, 0, fmt.Errorf("terminal height is 0")
+	}
+	return h, w, nil
+}
+
+func (e *editor) rowCxToRx(row *eRow, cx int) int {
+	rx := 0
+	for i := range cx {
+		if row.chars[i] == '\t' {
+			rx += (edithTabStop - 1) - (rx % edithTabStop)
+		}
+		rx += 1
+	}
+	return rx
+}
+
+func (e *editor) updateRow(row *eRow) {
+	var sb strings.Builder
+	sb.Grow(len(row.chars))
+
+	idx := 0
+	for i := range len(row.chars) {
+		if row.chars[i] == '\t' {
+			sb.WriteByte(' ')
+			idx += 1
+			for idx%edithTabStop != 0 {
+				sb.WriteByte(' ')
+				idx += 1
+			}
 		} else {
-			fmt.Printf("%d ('%c')\r\n", c, c)
+			sb.WriteByte(row.chars[i])
+			idx += 1
+		}
+	}
+
+	row.render = sb.String()
+}
+
+func (e *editor) appendRow(s string) {
+	e.rows = append(e.rows, eRow{chars: s})
+	e.updateRow(&e.rows[len(e.rows)-1])
+}
+
+// file i/o
+func (e *editor) open(filename string) error {
+	e.filename = filename
+	file, err := os.Open(filename)
+	if err != nil {
+		return fmt.Errorf("open file %q: %w", filename, err)
+	}
+	defer file.Close()
+
+	sc := bufio.NewScanner(file)
+	for sc.Scan() {
+		line := strings.TrimRight(sc.Text(), "\r\n")
+		e.appendRow(line)
+	}
+
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("scan file %q: %w", filename, err)
+	}
+
+	return nil
+}
+
+// output
+
+func clearScreen() error {
+	// put cursor at the top-left corner
+	// <esc>[1;1H (rows and cols are numbered starting at 1, not 0)
+	if _, err := os.Stdout.WriteString("\x1b[2J\x1b[H"); err != nil {
+		return err
+	}
+	return nil
+
+}
+
+func (e *editor) scroll() {
+	e.rx = 0
+	if e.cy < len(e.rows) {
+		e.rx = e.rowCxToRx(&e.rows[e.cy], e.cx)
+	}
+
+	if e.cy < e.rowOffset {
+		e.rowOffset = e.cy
+	}
+	if e.cy >= e.rowOffset+e.screenRows {
+		e.rowOffset = e.cy - e.screenRows + 1
+	}
+	if e.rx < e.colOffset {
+		e.colOffset = e.rx
+	}
+	if e.rx >= e.colOffset+e.screenCols {
+		e.colOffset = e.rx - e.screenCols + 1
+	}
+}
+
+func (e *editor) drawRows(sb *strings.Builder) error {
+	for y := range e.screenRows {
+		fileRow := y + e.rowOffset
+		if fileRow >= len(e.rows) {
+			if len(e.rows) == 0 && y == e.screenRows/3 {
+				welcome := fmt.Sprintf("EDITH editor -- version %s", edithVersion)
+				if len(welcome) > e.screenCols {
+					welcome = welcome[:e.screenCols]
+				}
+				padding := (e.screenCols - len(welcome)) / 2
+				if padding > 0 {
+					sb.WriteString("~")
+					padding -= 1
+				}
+				if padding > 0 {
+					sb.WriteString(strings.Repeat(" ", padding))
+				}
+				sb.WriteString(welcome)
+			} else {
+				sb.WriteString("~")
+			}
+		} else {
+			line := e.rows[fileRow].render
+
+			if e.colOffset < len(line) {
+				line = line[e.colOffset:]
+			} else {
+				line = ""
+			}
+
+			if len(line) > e.screenCols {
+				line = line[:e.screenCols]
+			}
+
+			sb.WriteString(line)
 		}
 
-		if c == 'q' {
+		sb.WriteString("\x1b[K")
+		sb.WriteString("\r\n")
+	}
+	return nil
+}
+
+func (e *editor) drawStatusBar(sb *strings.Builder) {
+	sb.WriteString("\x1b[7m")
+
+	name := e.filename
+	if name == "" {
+		name = "[No Name]"
+	}
+	if len(name) > 20 {
+		name = name[:20]
+	}
+
+	status := fmt.Sprintf("%s - %d lines", name, len(e.rows))
+	rstatus := fmt.Sprintf("%d/%d", e.cy+1, len(e.rows))
+
+	if len(status) > e.screenCols {
+		status = status[:e.screenCols]
+	}
+	sb.WriteString(status)
+
+	currLen := len(status)
+	for currLen < e.screenCols {
+		if e.screenCols-currLen == len(rstatus) {
+			sb.WriteString(rstatus)
+			break
+		}
+		sb.WriteString(" ")
+		currLen++
+	}
+
+	sb.WriteString("\x1b[m")
+	sb.WriteString("\r\n")
+}
+
+func (e *editor) drawMessageBar(sb *strings.Builder) {
+	sb.WriteString("\x1b[K")
+
+	msg := e.statusMsg
+	if len(msg) > e.screenCols {
+		msg = msg[:e.screenCols]
+	}
+	if msg != "" && time.Since(e.statusMsgTime) < 5*time.Second {
+		sb.WriteString(msg)
+	}
+}
+
+func (e *editor) refreshScreen() error {
+	e.scroll()
+
+	var sb strings.Builder
+	sb.Grow(e.screenRows * 16)
+
+	sb.WriteString("\x1b[?25l")
+	sb.WriteString("\x1b[H")
+
+	if err := e.drawRows(&sb); err != nil {
+		return fmt.Errorf("draw rows: %w", err)
+	}
+	e.drawStatusBar(&sb)
+	e.drawMessageBar(&sb)
+
+	fmt.Fprintf(
+		&sb, "\x1b[%d;%dH",
+		(e.cy-e.rowOffset)+1, (e.rx-e.colOffset)+1,
+	)
+	sb.WriteString("\x1b[?25h")
+
+	if _, err := os.Stdout.WriteString(sb.String()); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (e *editor) setStatusMessage(format string, args ...any) {
+	e.statusMsg = fmt.Sprintf(format, args...)
+	e.statusMsgTime = time.Now()
+}
+
+// input
+
+func (e *editor) moveCursor(key Key) {
+	var row *eRow
+	if e.cy < len(e.rows) {
+		row = &e.rows[e.cy]
+	}
+
+	switch key {
+	case arrowLeft:
+		if e.cx != 0 {
+			e.cx -= 1
+		} else if e.cy > 0 {
+			e.cy -= 1
+			e.cx = len(e.rows[e.cy].chars)
+		}
+	case arrowRight:
+		if row != nil && e.cx < len(row.chars) {
+			e.cx += 1
+		} else if row != nil && e.cx == len(row.chars) {
+			e.cy += 1
+			e.cx = 0
+		}
+	case arrowUp:
+		if e.cy != 0 {
+			e.cy -= 1
+		}
+	case arrowDown:
+		if e.cy != len(e.rows) {
+			e.cy += 1
+		}
+	}
+
+	rowLen := 0
+	if e.cy < len(e.rows) {
+		rowLen = len(e.rows[e.cy].chars)
+	}
+	if e.cx > rowLen {
+		e.cx = rowLen
+	}
+}
+
+func (e *editor) processKeypress(keys <-chan byte, errs <-chan error) error {
+	c, err := e.readKey(keys, errs)
+	if err != nil {
+		return err
+	}
+
+	if c == keyNone {
+		return nil
+	}
+
+	switch c {
+	case ctrlKey('q'):
+		return errQuit
+	case homeKey:
+		e.cx = 0
+	case endKey:
+		if e.cy < len(e.rows) {
+			e.cx = len(e.rows[e.cy].chars)
+		}
+	case pageUp, pageDown:
+		if c == pageUp {
+			e.cy = e.rowOffset
+		} else {
+			e.cy = min(e.rowOffset+e.screenRows-1, len(e.rows))
+		}
+
+		for range e.screenRows {
+			switch c {
+			case pageUp:
+				e.moveCursor(arrowUp)
+			case pageDown:
+				e.moveCursor(arrowDown)
+			}
+		}
+	case arrowUp, arrowDown, arrowLeft, arrowRight:
+		e.moveCursor(c)
+	}
+
+	return nil
+}
+
+func main() {
+	fd := int(os.Stdin.Fd())
+	restore, err := enableRawMode(fd)
+	if err != nil {
+		slog.Error("enable raw mode", "error", err)
+		return
+	}
+	defer restore()
+	defer func() {
+		_ = clearScreen()
+	}()
+
+	editor, err := newEditor(fd)
+	if err != nil {
+		slog.Error("init editor", "error", err)
+		return
+	}
+
+	if len(os.Args) >= 2 {
+		if err := editor.open(os.Args[1]); err != nil {
+			slog.Error("open file", "error", err)
+			return
+		}
+	}
+	editor.setStatusMessage("HELP: Ctrl-Q = quit")
+
+	keys, errs := startKeyReader()
+
+	for {
+		if err := editor.refreshScreen(); err != nil {
+			slog.Error("refresh screen", "error", err)
+			break
+		}
+
+		if err := editor.processKeypress(keys, errs); err != nil {
+			if errors.Is(err, errQuit) {
+				break
+			}
+			slog.Error("editor loop", "error", err)
 			break
 		}
 	}

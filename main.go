@@ -513,6 +513,15 @@ func (e *editor) processKeypress(keys <-chan byte, errs <-chan error) error {
 }
 
 func main() {
+	logFile, err := os.OpenFile("app.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		panic(err)
+	}
+	defer logFile.Close()
+
+	handler := slog.NewTextHandler(logFile, &slog.HandlerOptions{Level: slog.LevelInfo})
+	slog.SetDefault(slog.New(handler))
+
 	fd := int(os.Stdin.Fd())
 	restore, err := enableRawMode(fd)
 	if err != nil {

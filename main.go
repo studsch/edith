@@ -6,16 +6,16 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"time"
-	"slices"
 
 	"golang.org/x/term"
 )
 
 const (
-	edithVersion = "0.0.1"
-	edithTabStop = 8
+	edithVersion   = "0.0.1"
+	edithTabStop   = 8
 	edithQuitTimes = 3
 )
 
@@ -59,8 +59,8 @@ type editor struct {
 	cy            int
 	rx            int
 	rows          []eRow
-	dirty bool
-	quitTimes int
+	dirty         bool
+	quitTimes     int
 	filename      string
 	statusMsg     string
 	statusMsgTime time.Time
@@ -75,7 +75,7 @@ func newEditor(fd int) (*editor, error) {
 		fd:         fd,
 		screenRows: rows - 2,
 		screenCols: cols,
-		quitTimes: edithQuitTimes,
+		quitTimes:  edithQuitTimes,
 	}
 	return e, nil
 }
@@ -237,6 +237,21 @@ func (e *editor) rowCxToRx(row *eRow, cx int) int {
 	return rx
 }
 
+func (e *editor) rowRxToCx(row *eRow, rx int) int {
+	curRx, cx := 0, 0
+	for cx = 0; cx < len(row.chars); cx++ {
+		if row.chars[cx] == '\t' {
+			curRx += (edithTabStop - 1) - (curRx % edithTabStop)
+		}
+		curRx += 1
+
+		if curRx > rx {
+			return cx
+		}
+	}
+	return cx
+}
+
 func (e *editor) updateRow(row *eRow) {
 	var sb strings.Builder
 	sb.Grow(len(row.chars))
@@ -299,14 +314,14 @@ func (e *editor) rowDelChar(row *eRow, at int) {
 	if at < 0 || at >= len(row.chars) {
 		return
 	}
-	row.chars = row.chars[:at]+row.chars[at+1:]
+	row.chars = row.chars[:at] + row.chars[at+1:]
 	e.updateRow(row)
 	e.dirty = true
 }
 
 // editor operations
 
-func(e *editor) insertChar(c byte) {
+func (e *editor) insertChar(c byte) {
 	if e.cy == len(e.rows) {
 		e.insertRow(len(e.rows), "")
 	}
@@ -314,7 +329,7 @@ func(e *editor) insertChar(c byte) {
 	e.cx += 1
 }
 
-func(e *editor) insertNewLine() {
+func (e *editor) insertNewLine() {
 	if e.cx == 0 {
 		e.insertRow(e.cy, "")
 	} else {
@@ -355,7 +370,7 @@ func (e *editor) rowsTostring() string {
 
 	totalLen := 0
 	for _, row := range e.rows {
-		totalLen += len(row.chars)+1
+		totalLen += len(row.chars) + 1
 	}
 	sb.Grow(totalLen)
 
@@ -390,9 +405,9 @@ func (e *editor) open(filename string) error {
 	return nil
 }
 
-func (e *editor) save(keys <-chan byte, errs <- chan error) error {
+func (e *editor) save(keys <-chan byte, errs <-chan error) error {
 	if e.filename == "" {
-		filename, ok, err := e.prompt("Save as: %s (ESC to cancel)", keys, errs)
+		filename, ok, err := e.prompt("Save as: %s (ESC to cancel)", nil, keys, errs)
 		if err != nil {
 			return err
 		}
@@ -411,6 +426,72 @@ func (e *editor) save(keys <-chan byte, errs <- chan error) error {
 
 	e.dirty = false
 	e.setStatusMessage("%d bytes written to disk", len(content))
+
+	return nil
+}
+
+func (e *editor) find(keys <-chan byte, errs <-chan error) error {
+	savedCx := e.cx
+	savedCy := e.cy
+	savedColOffset := e.colOffset
+	savedRowOffset := e.rowOffset
+
+	lastMatch := -1
+	direction := 1
+
+	onKey := func(query string, key Key) {
+		if key == '\r' || key == keyEsc {
+			lastMatch = -1
+			direction = 1
+			return
+		}
+
+		switch key {
+		case arrowRight, arrowDown:
+			direction = 1
+		case arrowLeft, arrowUp:
+			direction = -1
+		default:
+			lastMatch = -1
+			direction = 1
+		}
+
+		if lastMatch == -1 {
+			direction = 1
+		}
+
+		current := lastMatch
+		for range len(e.rows) {
+			current += direction
+
+			if current == -1 {
+				current = len(e.rows) - 1
+			} else if current == len(e.rows) {
+				current = 0
+			}
+
+			row := &e.rows[current]
+			if matchIdx := strings.Index(row.render, query); matchIdx != -1 {
+				lastMatch = current
+				e.cy = current
+				e.cx = e.rowRxToCx(row, matchIdx)
+				e.rowOffset = len(e.rows)
+				break
+			}
+
+		}
+	}
+
+	_, ok, err := e.prompt("Search: %s (Use ESC/Arrows/Enter)", onKey, keys, errs)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		e.cx = savedCx
+		e.cy = savedCy
+		e.colOffset = savedColOffset
+		e.rowOffset = savedRowOffset
+	}
 
 	return nil
 }
@@ -574,7 +655,12 @@ func (e *editor) setStatusMessage(format string, args ...any) {
 
 // input
 
-func (e *editor) prompt(p string, keys <-chan byte, errs <-chan error) (string, bool, error) {
+func (e *editor) prompt(
+	p string,
+	callback func(query string, key Key),
+	keys <-chan byte,
+	errs <-chan error,
+) (string, bool, error) {
 	buf := ""
 
 	for {
@@ -599,16 +685,26 @@ func (e *editor) prompt(p string, keys <-chan byte, errs <-chan error) (string, 
 			}
 		case keyEsc:
 			e.setStatusMessage("")
+			if callback != nil {
+				callback(buf, c)
+			}
 			return "", false, nil
 		case '\r':
 			if len(buf) > 0 {
 				e.setStatusMessage("")
+				if callback != nil {
+					callback(buf, c)
+				}
 				return buf, true, nil
 			}
 		default:
 			if c >= 32 && c <= 126 {
 				buf += string(byte(c))
 			}
+		}
+
+		if callback != nil {
+			callback(buf, c)
 		}
 	}
 }
@@ -686,6 +782,10 @@ func (e *editor) processKeypress(keys <-chan byte, errs <-chan error) error {
 		if e.cy < len(e.rows) {
 			e.cx = len(e.rows[e.cy].chars)
 		}
+	case ctrlKey('f'):
+		if err := e.find(keys, errs); err != nil {
+			return err
+		}
 	case backspace, ctrlKey('h'), delKey:
 		if c == delKey {
 			e.moveCursor(arrowRight)
@@ -753,7 +853,7 @@ func main() {
 			return
 		}
 	}
-	editor.setStatusMessage("HELP: Ctrl-S = save | Ctrl-Q = quit")
+	editor.setStatusMessage("HELP: Ctrl-S = save | Ctrl-Q = quit | Ctrl-F = find")
 
 	keys, errs := startKeyReader()
 

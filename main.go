@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -22,6 +23,7 @@ const (
 var errQuit = errors.New("quit")
 
 type Key int
+type Highlight uint8
 
 const (
 	keyNone Key = 0
@@ -38,6 +40,18 @@ const (
 	endKey
 	pageUp
 	pageDown
+
+	hlHighlightNumbers = 1 << 0
+	hlHighlightStrings = 1 << 1
+
+	hlNormal Highlight = iota
+	hlComment
+	hlMlComment
+	hlKeyword1
+	hlKeyword2
+	hlString
+	hlNumber
+	hlMatch
 )
 
 func ctrlKey(key byte) Key {
@@ -45,10 +59,28 @@ func ctrlKey(key byte) Key {
 	return Key(key & 0x1f)
 }
 
-type eRow struct {
-	chars  string
-	render string
+func isControl(c byte) bool {
+	return c < 32 || c == 127
 }
+
+type eRow struct {
+	idx           int
+	chars         string
+	render        string
+	hl            []Highlight
+	hlOpenComment bool
+}
+
+type editorSyntax struct {
+	filetype              string
+	filematch             []string
+	keywords              []string
+	singlelineCommetStart string
+	multilineCommentStart string
+	multilineCommentEnd   string
+	flags                 int
+}
+
 type editor struct {
 	fd            int
 	rowOffset     int
@@ -64,6 +96,7 @@ type editor struct {
 	filename      string
 	statusMsg     string
 	statusMsgTime time.Time
+	syntax        *editorSyntax
 }
 
 func newEditor(fd int) (*editor, error) {
@@ -78,6 +111,30 @@ func newEditor(fd int) (*editor, error) {
 		quitTimes:  edithQuitTimes,
 	}
 	return e, nil
+}
+
+// filetypes
+
+// why not hashmap? key - file extension
+var hldb = []editorSyntax{
+	{
+		filetype:              "go",
+		filematch:             []string{".go"},
+		singlelineCommetStart: "//",
+		multilineCommentStart: "/*",
+		multilineCommentEnd:   "*/",
+		keywords: []string{ // thanks to AI
+			"break", "default", "func", "interface", "select", "case", "defer",
+			"go", "map", "struct", "chan", "else", "goto", "package", "switch",
+			"const", "fallthrough", "if", "range", "type", "continue", "for",
+			"import", "return", "var",
+			"bool|", "byte|", "rune|", "int|", "int8|", "int16|", "int32|", "int64|",
+			"uint|", "uint8|", "uint16|", "uint32|", "uint64|", "uintptr|",
+			"float32|", "float64|", "complex64|", "complex128|",
+			"string|", "error|", "any|", "true|", "false|", "nil|", "iota|",
+		},
+		flags: hlHighlightNumbers | hlHighlightStrings,
+	},
 }
 
 // terminal
@@ -224,6 +281,190 @@ func getWindowSize(fd int) (rows, cols int, err error) {
 	return h, w, nil
 }
 
+// syntax highlighting
+
+func isDigit(c byte) bool {
+	return c >= '0' && c <= '9'
+}
+
+func isSeparator(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\x00' || strings.IndexByte(",.()+-/*=~%<>[];", c) != -1
+}
+
+func (e *editor) updateSyntax(row *eRow) {
+	row.hl = make([]Highlight, len(row.render))
+
+	if e.syntax == nil {
+		return
+	}
+
+	keywords := e.syntax.keywords
+	scs := e.syntax.singlelineCommetStart
+	mcs := e.syntax.multilineCommentStart
+	mce := e.syntax.multilineCommentEnd
+
+	prevSep := true
+	var inString byte
+	inComment := row.idx > 0 && e.rows[row.idx-1].hlOpenComment
+
+	i := 0
+	for i < len(row.render) {
+		c := row.render[i]
+
+		prevHl := hlNormal
+		if i > 0 {
+			prevHl = row.hl[i-1]
+		}
+
+		if scs != "" && inString == 0 {
+			if strings.HasPrefix(row.render[i:], scs) {
+				for j := i; j < len(row.render); j++ {
+					row.hl[j] = hlComment
+				}
+				break
+			}
+		}
+
+		if mcs != "" && mce != "" && inString == 0 {
+			if inComment {
+				row.hl[i] = hlMlComment
+				if strings.HasPrefix(row.render[i:], mce) {
+					for j := i; j < i+len(mce); j++ {
+						row.hl[j] = hlMlComment
+					}
+					i += len(mce)
+					inComment = false
+					prevSep = true
+					continue
+				}
+				i += 1
+				continue
+			} else if strings.HasPrefix(row.render[i:], mcs) {
+				for j := i; j < i+len(mcs); j++ {
+					row.hl[j] = hlMlComment
+				}
+				i += len(mcs)
+				inComment = true
+				continue
+			}
+		}
+
+		if e.syntax.flags&hlHighlightStrings != 0 {
+			if inString != 0 {
+				row.hl[i] = hlString
+
+				if c == '\\' && i+1 < len(row.render) {
+					row.hl[i+1] = hlString
+					i += 2
+					continue
+				}
+
+				if c == inString {
+					inString = 0
+				}
+				i += 1
+				prevSep = true
+				continue
+			} else if c == '"' || c == '\'' {
+				inString = c
+				row.hl[i] = hlString
+				i += 1
+				continue
+			}
+		}
+
+		if e.syntax.flags&hlHighlightNumbers != 0 {
+			if (isDigit(c) && (prevSep || prevHl == hlNumber)) || (c == '.' && prevHl == hlNumber) {
+				row.hl[i] = hlNumber
+				i += 1
+				prevSep = false
+				continue
+			}
+		}
+
+		if prevSep {
+			foundKw := false
+			for _, kw := range keywords {
+				kw2 := strings.HasSuffix(kw, "|")
+				if kw2 {
+					kw = strings.TrimSuffix(kw, "|")
+				}
+
+				kwLen := len(kw)
+				if strings.HasPrefix(row.render[i:], kw) && (i+kwLen == len(row.render) || isSeparator(row.render[i+kwLen])) {
+					hlType := hlKeyword1
+					if kw2 {
+						hlType = hlKeyword2
+					}
+
+					for j := i; j < i+kwLen; j++ {
+						row.hl[j] = hlType
+					}
+
+					i += kwLen
+					foundKw = true
+					break
+				}
+			}
+
+			if foundKw {
+				prevSep = false
+				continue
+			}
+		}
+
+		prevSep = isSeparator(c)
+		i += 1
+	}
+
+	changed := row.hlOpenComment != inComment
+	row.hlOpenComment = inComment
+	if changed && row.idx+1 < len(e.rows) {
+		e.updateSyntax(&e.rows[row.idx+1])
+	}
+}
+
+func (e *editor) selectSyntaxHighlight() {
+	e.syntax = nil
+	if e.filename == "" {
+		return
+	}
+
+	ext := filepath.Ext(e.filename)
+	for i := range hldb {
+		entry := &hldb[i]
+		for _, pattern := range entry.filematch {
+			isExt := strings.HasPrefix(pattern, ".")
+			if (isExt && ext != "" && ext == pattern) || (!isExt && strings.Contains(e.filename, pattern)) {
+				e.syntax = entry
+				for fileRow := range e.rows {
+					e.updateSyntax(&e.rows[fileRow])
+				}
+				return
+			}
+		}
+	}
+}
+
+func (e *editor) syntaxToColor(hl Highlight) int {
+	switch hl {
+	case hlNumber:
+		return 31
+	case hlKeyword2:
+		return 32
+	case hlKeyword1:
+		return 33
+	case hlMatch:
+		return 34
+	case hlString:
+		return 35
+	case hlComment, hlMlComment:
+		return 36
+	default:
+		return 37
+	}
+}
+
 // row operations
 
 func (e *editor) rowCxToRx(row *eRow, cx int) int {
@@ -272,6 +513,8 @@ func (e *editor) updateRow(row *eRow) {
 	}
 
 	row.render = sb.String()
+
+	e.updateSyntax(row)
 }
 
 func (e *editor) insertRow(at int, s string) {
@@ -279,11 +522,14 @@ func (e *editor) insertRow(at int, s string) {
 		return
 	}
 
-	newRow := eRow{chars: s}
-	e.updateRow(&newRow)
-
+	newRow := eRow{idx: at, chars: s}
 	e.rows = slices.Insert(e.rows, at, newRow)
 
+	for i := at + 1; i < len(e.rows); i++ {
+		e.rows[i].idx = i
+	}
+
+	e.updateRow(&e.rows[at])
 	e.dirty = true
 }
 
@@ -292,6 +538,11 @@ func (e *editor) delRow(at int) {
 		return
 	}
 	e.rows = slices.Delete(e.rows, at, at+1)
+
+	for i := at; i < len(e.rows); i++ {
+		e.rows[i].idx = i
+	}
+
 	e.dirty = true
 }
 
@@ -384,6 +635,8 @@ func (e *editor) rowsTostring() string {
 
 func (e *editor) open(filename string) error {
 	e.filename = filename
+	e.selectSyntaxHighlight()
+
 	file, err := os.Open(filename)
 	if err != nil {
 		return fmt.Errorf("open file %q: %w", filename, err)
@@ -416,6 +669,7 @@ func (e *editor) save(keys <-chan byte, errs <-chan error) error {
 			return nil
 		}
 		e.filename = filename
+		e.selectSyntaxHighlight()
 	}
 
 	content := e.rowsTostring()
@@ -439,7 +693,16 @@ func (e *editor) find(keys <-chan byte, errs <-chan error) error {
 	lastMatch := -1
 	direction := 1
 
+	savedHlLine := -1
+	var savedHl []Highlight
+
 	onKey := func(query string, key Key) {
+		if savedHlLine != -1 && savedHl != nil {
+			copy(e.rows[savedHlLine].hl, savedHl)
+			savedHlLine = -1
+			savedHl = nil
+		}
+
 		if key == '\r' || key == keyEsc {
 			lastMatch = -1
 			direction = 1
@@ -476,6 +739,13 @@ func (e *editor) find(keys <-chan byte, errs <-chan error) error {
 				e.cy = current
 				e.cx = e.rowRxToCx(row, matchIdx)
 				e.rowOffset = len(e.rows)
+
+				savedHlLine = current
+				savedHl = slices.Clone(row.hl)
+				for i := matchIdx; i < matchIdx+len(query); i++ {
+					row.hl[i] = hlMatch
+				}
+
 				break
 			}
 
@@ -551,18 +821,51 @@ func (e *editor) drawRows(sb *strings.Builder) error {
 			}
 		} else {
 			line := e.rows[fileRow].render
+			hl := e.rows[fileRow].hl
 
 			if e.colOffset < len(line) {
 				line = line[e.colOffset:]
+				hl = hl[e.colOffset:]
 			} else {
 				line = ""
+				hl = nil
 			}
 
 			if len(line) > e.screenCols {
 				line = line[:e.screenCols]
+				hl = hl[:e.screenCols]
 			}
 
-			sb.WriteString(line)
+			currentColor := -1
+			for i := range len(line) {
+				if isControl(line[i]) {
+					sym := byte('?')
+					if line[i] <= 26 {
+						sym = '@' + line[i]
+					}
+					sb.WriteString("\x1b[7m")
+					sb.WriteByte(sym)
+					sb.WriteString("\x1b[m")
+
+					if currentColor != -1 {
+						fmt.Fprintf(sb, "\x1b[%dm", currentColor)
+					}
+				} else if hl[i] == hlNormal {
+					if currentColor != -1 {
+						sb.WriteString("\x1b[39m")
+						currentColor = -1
+					}
+					sb.WriteByte(line[i])
+				} else {
+					color := e.syntaxToColor(hl[i])
+					if color != currentColor {
+						currentColor = color
+						fmt.Fprintf(sb, "\x1b[%dm", color)
+					}
+					sb.WriteByte(line[i])
+				}
+			}
+			sb.WriteString("\x1b[39m")
 		}
 
 		sb.WriteString("\x1b[K")
@@ -587,8 +890,13 @@ func (e *editor) drawStatusBar(sb *strings.Builder) {
 		modified = "(modified)"
 	}
 
+	ft := "no ft"
+	if e.syntax != nil {
+		ft = e.syntax.filetype
+	}
+
 	status := fmt.Sprintf("%s - %d lines %s", name, len(e.rows), modified)
-	rstatus := fmt.Sprintf("%d/%d", e.cy+1, len(e.rows))
+	rstatus := fmt.Sprintf("%s | %d/%d", ft, e.cy+1, len(e.rows))
 
 	if len(status) > e.screenCols {
 		status = status[:e.screenCols]
